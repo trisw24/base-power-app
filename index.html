@@ -1564,11 +1564,11 @@ proofFlag(c, entry.date)
           data.push([], [], ["⚠️ ESCALATIONS — NOT COUNTED AS SALES"], header, ...escs, [], ["ESCALATION TOTAL", "", "", "", `${escs.length} escalation${escs.length !== 1 ? "s" : ""}`]);
         }
         const ws = XLSX.utils.aoa_to_sheet(data);
-        ws["!cols"] = [14, 16, 12, 20, 24, 22, 12, 9, 34, 28, 16, 24, 44, 12, 18, 14, 36].map(w => ({ wch: w }));
+        ws["!cols"] = [14, 16, 12, 20, 24, 22, 12, 9, 34, 28, 16, 24, 44, 12, 18, 60, 36].map(w => ({ wch: w }));
 // Turn photo URLs into clickable "View Photo" links
 for (let r = 1; r < data.length; r++) {
 const cell = ws[XLSX.utils.encode_cell({ r, c: PROOF_COL })];
-if (cell && typeof cell.v === "string" && cell.v.startsWith("http")) { cell.l = { Target: cell.v, Tooltip: "Open proof photo" }; cell.v = "View Photo"; cell.t = "s"; }
+if (cell && typeof cell.v === "string" && cell.v.startsWith("http")) { cell.l = { Target: cell.v, Tooltip: "Open proof photo" }; cell.t = "s"; }
 }
         for (let r = 1; r < data.length; r++) TEXT_COLS.forEach(col => {
           const cell = ws[XLSX.utils.encode_cell({ r, c: col })]; if (cell) cell.t = "s";
