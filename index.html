@@ -318,6 +318,26 @@
     .empty-state { text-align: center; color: #4b5563; padding: 40px 24px; font-size: 14px; }
     .loading { text-align: center; color: #4b5563; padding: 20px; font-size: 13px; }
     .hidden { display: none !important; }
+
+/* Proof photos */
+.proof-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.proof-btn { position: relative; display: inline-flex; align-items: center; gap: 6px; background: #0a1628; border: 1px dashed #2563eb; border-radius: 8px; padding: 10px 14px; color: #60a5fa; font-size: 13px; font-weight: 700; cursor: pointer; }
+.proof-btn.has-photo { border-style: solid; border-color: #16a34a; color: #4ade80; background: #052e16; }
+.proof-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.proof-preview { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid #1f2937; }
+.proof-status { font-size: 11px; color: #9ca3af; }
+.proof-status.err, .proof-flag { color: #f87171; }
+.admin-proof { display: flex; align-items: center; gap: 8px; padding: 0 0 8px 18px; font-size: 11px; color: #6b7280; flex-wrap: wrap; }
+.proof-thumb { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; border: 1px solid #1f2937; display: block; }
+.proof-missing { color: #f87171; font-weight: 700; }
+.proof-mini-btn { position: relative; background: #0a0f1a; border: 1px solid #1f2d3d; border-radius: 6px; padding: 4px 8px; color: #60a5fa; font-size: 11px; cursor: pointer; }
+.admin-tools { display: flex; gap: 8px; padding: 0 16px 12px; flex-wrap: wrap; }
+.admin-tool-btn { flex: 1; background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px; color: #9ca3af; font-size: 13px; font-weight: 700; cursor: pointer; font-family: inherit; }
+.admin-tool-btn.on { border-color: #f87171; color: #f87171; background: #1f0d0d; }
+#admin-days.missing-only .cust-block.has-proof, #admin-days.missing-only .cust-block.is-esc { display: none; }
+.trash-panel { margin: 0 16px 12px; background: #0d1117; border: 1px solid #1f2937; border-radius: 10px; padding: 10px 12px; font-size: 12px; color: #9ca3af; }
+.trash-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #0f1520; }
+.trash-item:last-child { border-bottom: none; }
   </style>
 </head>
 <body>
@@ -469,7 +489,12 @@
       </div>
     </div>
     <button class="export-btn" onclick="exportCSV()">⬇️ Export to Excel</button>
-    <div id="admin-days"><div class="loading">Loading submissions...</div></div>
+<div class="admin-tools">
+<button class="admin-tool-btn" id="missing-btn" onclick="toggleMissingOnly()">📷 Show missing proof only</button>
+<button class="admin-tool-btn" onclick="toggleTrash()">🗑 Recently deleted</button>
+</div>
+<div class="trash-panel hidden" id="trash-panel"></div>
+<div id="admin-days"><div class="loading">Loading submissions...</div></div>
   </div>
 
 </div>
@@ -631,7 +656,185 @@
   }
   function isEsc(c) { return c.kind === "escalation"; }
 
-  // ── SUPABASE ───────────────────────────────────────────────────────────────
+  // ── PROOF PHOTOS ───────────────────────────────────────────────────────────
+const PROOF_BUCKET = "sale-proofs";
+
+function compressImage(file, maxDim = 1600, quality = 0.8) {
+return new Promise(resolve => {
+const url = URL.createObjectURL(file);
+const img = new Image();
+img.onload = () => {
+try {
+const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+const canvas = document.createElement("canvas");
+canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+canvas.toBlob(b => { URL.revokeObjectURL(url); resolve(b || file); }, "image/jpeg", quality);
+} catch(e) { URL.revokeObjectURL(url); resolve(file); }
+};
+img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+img.src = url;
+});
+}
+
+function randomId() {
+if (window.crypto?.randomUUID) return crypto.randomUUID();
+return Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+}
+
+// Uploads to Supabase Storage. File names are long random IDs, so links can be opened by anyone who has them (e.g. SCI from the Excel file) but can't be guessed.
+async function uploadProof(file) {
+const blob = await compressImage(file);
+const type = blob.type || "image/jpeg";
+const ext = type === "image/png" ? "png" : type === "image/heic" ? "heic" : "jpg";
+const path = `${todayKey()}/${randomId()}.${ext}`;
+const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${PROOF_BUCKET}/${path}`, {
+method: "POST",
+headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "Content-Type": type, "x-upsert": "false" },
+body: blob
+});
+if (!res.ok) throw new Error(await res.text());
+return {
+proofUrl: `${SUPABASE_URL}/storage/v1/object/public/${PROOF_BUCKET}/${path}`,
+proofPath: path,
+proofTakenAt: new Date(file.lastModified || Date.now()).toISOString(),
+proofUploadedAt: new Date().toISOString()
+};
+}
+
+// Flags a photo whose date is more than a day away from the sale date (best effort — some phones reset the date on gallery uploads)
+function proofFlag(c, dateStr) {
+if (!c || !c.proofTakenAt || !dateStr) return "";
+const taken = new Date(c.proofTakenAt), sale = new Date(dateStr + "T12:00:00");
+if (isNaN(taken) || isNaN(sale)) return "";
+return Math.abs(taken - sale) / 86400000 > 1.5 ? `Photo dated ${taken.toLocaleDateString("en-US", { month: "short", day: "numeric" })} — doesn't match sale date` : "";
+}
+
+async function onProofPicked(id, input) {
+const file = input.files && input.files[0];
+const entry = document.getElementById("ce-"+id);
+if (!file || !entry) return;
+const status = document.getElementById("cproof-status-"+id);
+const img = document.getElementById("cproof-img-"+id);
+const btn = document.getElementById("cproof-btn-"+id);
+img.src = URL.createObjectURL(file); img.classList.remove("hidden");
+status.className = "proof-status"; status.textContent = "Uploading...";
+entry.dataset.uploading = "1";
+try {
+const meta = await uploadProof(file);
+Object.assign(entry.dataset, meta);
+btn.classList.add("has-photo");
+btn.firstChild.textContent = "📷 Change Photo";
+const flag = proofFlag(meta, document.getElementById("submission-date")?.value);
+status.className = "proof-status" + (flag ? " err" : "");
+status.textContent = flag ? "✓ Saved — " + flag : "✓ Photo saved";
+} catch(e) {
+console.error(e);
+status.className = "proof-status err"; status.textContent = "Upload failed — tap the button to try again";
+} finally {
+entry.dataset.uploading = "0"; input.value = "";
+}
+}
+
+function proofHtml(c, entry, i) {
+if (isEsc(c) && !c.proofUrl) return "";
+const pick = label => `<label class="proof-mini-btn">${label}<input type="file" accept="image/*" class="proof-input" onchange="adminUploadProof('${entry.id}',${i},this)" /></label>`;
+if (!c.proofUrl) return `<span class="proof-missing">📷 No proof photo</span>${pick("Add photo")}`;
+const flag = proofFlag(c, entry.date);
+const up = c.proofUploadedAt ? new Date(c.proofUploadedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+return `<a href="${esc(c.proofUrl)}" target="_blank" rel="noopener"><img class="proof-thumb" src="${esc(c.proofUrl)}" loading="lazy" alt="Proof photo" /></a>
+<span>📷 Uploaded ${esc(up)}${flag ? `<br><span class="proof-flag">⚠️ ${esc(flag)}</span>` : ""}</span>${pick("Replace")}`;
+}
+
+function missingProofCount(customers) {
+return (customers || []).filter(c => !isEsc(c) && !c.proofUrl).length;
+}
+
+async function adminUploadProof(entryId, idx, input) {
+const file = input.files && input.files[0];
+if (!file) return;
+input.parentElement.firstChild.textContent = "Uploading...";
+try {
+const meta = await uploadProof(file);
+const rows = await dbFetch(`submissions?id=eq.${entryId}`);
+if (!rows.length) return;
+const entry = rows[0];
+const updated = entry.customers.map((c,i) => i === idx ? { ...c, ...meta } : c);
+await updateSubmission(entryId, { customers: updated });
+refreshEntryCard(entryId, { ...entry, customers: updated });
+} catch(e) { console.error(e); alert("Photo upload failed. Check your connection and try again."); input.parentElement.firstChild.textContent = "Try again"; }
+}
+
+let missingOnly = false;
+function toggleMissingOnly() {
+missingOnly = !missingOnly;
+document.getElementById("admin-days").classList.toggle("missing-only", missingOnly);
+const b = document.getElementById("missing-btn");
+b.classList.toggle("on", missingOnly);
+b.textContent = missingOnly ? "📷 Showing missing proof — tap to show all" : "📷 Show missing proof only";
+}
+
+// ── TRASH (deleted items are backed up so they can be restored) ────────────
+async function saveToTrash(type, data) {
+try {
+await dbFetch(`settings`, { method: "POST", body: JSON.stringify({ key: `trash_${Date.now()}_${randomId().slice(0,8)}`, value: JSON.stringify({ type, data, deletedAt: new Date().toISOString(), restored: false }) }) });
+} catch(e) { console.error("Trash backup failed", e); }
+}
+
+function parseTrash(row) {
+try { const v = typeof row.value === "string" ? JSON.parse(row.value) : row.value; return v && v.type ? v : null; } catch(e) { return null; }
+}
+
+async function toggleTrash() {
+const panel = document.getElementById("trash-panel");
+if (!panel.classList.contains("hidden")) { panel.classList.add("hidden"); return; }
+panel.classList.remove("hidden");
+panel.innerHTML = "Loading...";
+try {
+const rows = await dbFetch(`settings?key=like.trash_*`);
+const items = rows.map(r => ({ key: r.key, v: parseTrash(r) })).filter(x => x.v && !x.v.restored)
+.sort((a,b) => (b.v.deletedAt || "").localeCompare(a.v.deletedAt || "")).slice(0, 50);
+if (!items.length) { panel.innerHTML = "Nothing deleted recently."; return; }
+panel.innerHTML = items.map(({ key, v }) => {
+const when = new Date(v.deletedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const what = v.type === "submission"
+? `Whole submission — ${esc(v.data.rep)}, ${esc(formatDateLabel(v.data.date))} (${(v.data.customers || []).length} customers)`
+: `${esc(v.data.customer?.name)} — ${esc(v.data.rep)}, ${esc(formatDateLabel(v.data.date))}`;
+return `<div class="trash-item"><span>${what}<br><span style="color:#4b5563">Deleted ${esc(when)}</span></span><button class="admin-add-confirm" onclick="restoreTrash('${esc(key)}')">Restore</button></div>`;
+}).join("");
+} catch(e) { panel.innerHTML = "Couldn't load deleted items."; }
+}
+
+async function restoreTrash(key) {
+try {
+const rows = await dbFetch(`settings?key=eq.${encodeURIComponent(key)}`);
+const v = rows.length ? parseTrash(rows[0]) : null;
+if (!v || v.restored) return;
+if (v.type === "submission") {
+const { id, created_at, ...rest } = v.data;
+const existing = await dbFetch(`submissions?id=eq.${id}`);
+if (existing.length) { alert("That submission already exists."); }
+else await insertSubmission(rest);
+} else {
+const { entryId, date, rep, customer } = v.data;
+const existing = await dbFetch(`submissions?id=eq.${entryId}`);
+if (existing.length) {
+const customers = [...existing[0].customers, customer];
+const { energy, battery } = calcStats(customers);
+await updateSubmission(entryId, { customers, enrollments: energy, batteries: battery });
+} else {
+const { energy, battery } = calcStats([customer]);
+await insertSubmission({ rep, date, time: new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }), customers: [customer], enrollments: energy, batteries: battery });
+}
+}
+await dbFetch(`settings?key=eq.${encodeURIComponent(key)}`, { method: "PATCH", body: JSON.stringify({ value: JSON.stringify({ ...v, restored: true }) }) });
+document.getElementById("trash-panel").classList.add("hidden");
+await renderAdmin();
+pushSlackLeaderboard();
+} catch(e) { console.error(e); alert("Couldn't restore that item."); }
+}
+
+// ── SUPABASE ───────────────────────────────────────────────────────────────
   async function dbFetch(path, options = {}) {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
       ...options,
@@ -651,6 +854,7 @@
   async function insertSubmission(entry) { return await dbFetch(`submissions`, { method: "POST", body: JSON.stringify(entry) }); }
   async function updateSubmission(id, patch) { return await dbFetch(`submissions?id=eq.${id}`, { method: "PATCH", body: JSON.stringify(patch) }); }
   async function deleteSubmissionById(id) {
+try { const rows = await dbFetch(`submissions?id=eq.${id}`); if (rows.length) await saveToTrash("submission", rows[0]); } catch(e) {}
     await fetch(`${SUPABASE_URL}/rest/v1/submissions?id=eq.${id}`, {
       method: "DELETE", headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` }
     });
@@ -717,6 +921,7 @@
     if (c.email) parts.push(`✉️ <a href="mailto:${esc(c.email)}">${esc(c.email)}</a>`);
     if (c.phone) parts.push(`📞 <a href="tel:${esc(String(c.phone).replace(/\D/g,""))}">${esc(c.phone)}</a>`);
     if (c.esid) parts.push(`🔌 ESID ${esc(c.esid)}`);
+if (c.confirmation) parts.push(`🧾 Conf # ${esc(c.confirmation)}`);
     return parts.length ? parts.join(" &nbsp;·&nbsp; ") : `<span style="color:#374151">No contact info</span>`;
   }
 
@@ -859,7 +1064,13 @@
         <input type="email" placeholder="Customer email" id="cemail-${id}" autocomplete="off" autocapitalize="off" />
         <input type="tel" placeholder="Phone number" id="cphone-${id}" inputmode="tel" autocomplete="off" oninput="this.value=formatPhone(this.value)" />
         <input type="text" class="full" placeholder="Meter ESID # (17 or 22 digits)" id="cesid-${id}" inputmode="numeric" autocomplete="off" oninput="this.value=cleanEsid(this.value)" />
-      </div>
+<input type="text" class="full" placeholder="Base confirmation # (optional)" id="cconf-${id}" autocomplete="off" />
+</div>
+<div class="proof-row">
+<label class="proof-btn" id="cproof-btn-${id}">📷 Add Proof Photo<input type="file" accept="image/*" class="proof-input" onchange="onProofPicked(${id}, this)" /></label>
+<img class="proof-preview hidden" id="cproof-img-${id}" alt="" />
+<span class="proof-status" id="cproof-status-${id}">Photo of the customer's finished Base screen</span>
+</div>
       <textarea class="notes hidden" id="cnotes-${id}" placeholder="What happened? Briefly explain why the sale couldn't be completed."></textarea>
     `;
     // Default selection
@@ -906,10 +1117,15 @@
         email: (document.getElementById("cemail-"+id)?.value || "").trim().toLowerCase(),
         phone: formatPhone(document.getElementById("cphone-"+id)?.value || ""),
         esid: cleanEsid(document.getElementById("cesid-"+id)?.value || ""),
-        notes: entry.dataset.kind === "escalation" ? (document.getElementById("cnotes-"+id)?.value || "").trim() : ""
-      });
-    });
-    return result;
+        notes: entry.dataset.kind === "escalation" ? (document.getElementById("cnotes-"+id)?.value || "").trim() : "",
+confirmation: (document.getElementById("cconf-"+id)?.value || "").trim(),
+proofUrl: entry.dataset.proofUrl || "",
+proofPath: entry.dataset.proofPath || "",
+proofTakenAt: entry.dataset.proofTakenAt || "",
+proofUploadedAt: entry.dataset.proofUploadedAt || ""
+});
+});
+return result;
   }
 
   function updateSummary() {
@@ -939,8 +1155,11 @@
     const selectedDate = document.getElementById("submission-date").value;
     if (!repName || customers.length === 0) return;
     const problem = validateCustomers(customers);
-    if (problem) { alert(problem); return; }
-    btn.disabled = true; btn.textContent = "Saving...";
+if (problem) { alert(problem); return; }
+if (document.querySelector('.customer-entry[data-uploading="1"]')) { alert("A proof photo is still uploading. Give it a few seconds and try again."); return; }
+const noProof = customers.filter(c => !isEsc(c) && !c.proofUrl);
+if (noProof.length && !confirm(`${noProof.length} sale(s) have no proof photo:\n${noProof.map(c => "• " + c.name).join("\n")}\n\nWithout a photo we can't fight it if Base won't pay. Submit anyway?`)) return;
+btn.disabled = true; btn.textContent = "Saving...";
     try {
       const existing = await dbFetch(`submissions?date=eq.${selectedDate}&order=created_at.asc`);
       const match = existing.find(s => s.rep.toLowerCase() === repName.toLowerCase());
@@ -1038,20 +1257,21 @@
         const data = byDate[day];
         const isToday = day === todayKey();
         const label = isToday ? "Today — " + formatDateLabel(day) : formatDateLabel(day);
-        let dE = 0, dB = 0, dAll = 0, dEsc = 0;
-        data.forEach(s => { const st = calcStats(s.customers); dE += st.energy; dB += st.battery; dAll += st.total; dEsc += st.escalations; });
+        let dE = 0, dB = 0, dAll = 0, dEsc = 0, dMiss = 0;
+data.forEach(s => { const st = calcStats(s.customers); dE += st.energy; dB += st.battery; dAll += st.total; dEsc += st.escalations; dMiss += missingProofCount(s.customers); });
         const block = document.createElement("div");
         block.className = "day-block";
         block.innerHTML = `
           <div class="day-header">
             <span class="day-label">${label}</span>
-            <span class="day-totals">${dAll} sales · ⚡${dE} · 🔋${dB}${dEsc ? ` · ⚠️${dEsc}` : ""}</span>
+            <span class="day-totals">${dAll} sales · ⚡${dE} · 🔋${dB}${dEsc ? ` · ⚠️${dEsc}` : ""}${dMiss ? ` · <span style="color:#f87171">📷${dMiss} missing</span>` : ""}</span>
           </div>
           ${data.map(entry => buildEntryCard(entry)).join("")}
         `;
         container.appendChild(block);
       });
-    } catch(e) { container.innerHTML = `<div class="empty-state">Error loading data.</div>`; }
+    container.classList.toggle("missing-only", missingOnly);
+} catch(e) { container.innerHTML = `<div class="empty-state">Error loading data.</div>`; }
   }
 
   function saleTypeLabel(saleType) {
@@ -1063,7 +1283,8 @@
   function buildEntryCard(entry) {
     const { total, energy, battery, escalations } = calcStats(entry.customers);
     const customerLines = entry.customers.map((c, i) => `
-      <div class="admin-customer-line" id="acl-${entry.id}-${i}">
+<div class="cust-block ${c.proofUrl ? "has-proof" : "no-proof"}${isEsc(c) ? " is-esc" : ""}">
+<div class="admin-customer-line" id="acl-${entry.id}-${i}">
         <span style="color:${isEsc(c)?"#fbbf24":"#374151"};font-size:16px">•</span>
         <span class="customer-name-span">${esc(c.name)}${isEsc(c) ? ` <span style="color:#fbbf24;font-size:11px;font-weight:700">ESCALATION</span>` : ""}</span>
         <span style="font-size:13px">${saleTypeLabel(resolvedType(c))}</span>
@@ -1080,6 +1301,7 @@
         <button class="del-customer-btn" onclick="adminDeleteCustomer('${entry.id}',${i})" title="Remove">✕</button>
       </div>
       <div class="admin-contact">${contactLine(c)}</div>
+<div class="admin-proof">${proofHtml(c, entry, i)}</div>
       ${c.notes ? `<div class="admin-notes">📝 ${esc(c.notes)}</div>` : ""}
       <div class="admin-edit-row" id="aedit-${entry.id}-${i}">
         <input type="text" id="ename-${entry.id}-${i}" value="${esc(c.name)}" placeholder="Customer name" />
@@ -1089,10 +1311,12 @@
         <input type="email" id="eemail-${entry.id}-${i}" value="${esc(c.email || "")}" placeholder="Email" />
         <input type="tel" id="ephone-${entry.id}-${i}" value="${esc(c.phone || "")}" placeholder="Phone" oninput="this.value=formatPhone(this.value)" />
         <input type="text" id="eesid-${entry.id}-${i}" value="${esc(c.esid || "")}" placeholder="ESID #" inputmode="numeric" oninput="this.value=cleanEsid(this.value)" />
-        <textarea id="enotes-${entry.id}-${i}" placeholder="Escalation notes">${esc(c.notes || "")}</textarea>
-        <button class="admin-add-confirm" onclick="adminSaveCustomer('${entry.id}',${i})">Save</button>
-      </div>
-    `).join("");
+        <input type="text" id="econf-${entry.id}-${i}" value="${esc(c.confirmation || "")}" placeholder="Confirmation #" />
+<textarea id="enotes-${entry.id}-${i}" placeholder="Escalation notes">${esc(c.notes || "")}</textarea>
+<button class="admin-add-confirm" onclick="adminSaveCustomer('${entry.id}',${i})">Save</button>
+</div>
+</div>
+`).join("");
 
     return `
       <div class="entry-card" id="ecard-${entry.id}">
@@ -1123,6 +1347,7 @@
             <input type="email" placeholder="Email" id="newemail-${entry.id}" />
             <input type="tel" placeholder="Phone" id="newphone-${entry.id}" oninput="this.value=formatPhone(this.value)" />
             <input type="text" placeholder="ESID #" id="newesid-${entry.id}" inputmode="numeric" oninput="this.value=cleanEsid(this.value)" />
+<input type="text" placeholder="Confirmation #" id="newconf-${entry.id}" />
             <select class="admin-add-type" id="newtype-${entry.id}">
               <option value="energy">⚡ Energy</option>
               <option value="battery">🔋 Battery</option>
@@ -1152,7 +1377,8 @@
       if (!rows.length) return;
       const entry = rows[0];
       const updated = entry.customers.filter((_,i) => i !== idx);
-      if (updated.length === 0) {
+if (updated.length > 0) await saveToTrash("customer", { entryId, date: entry.date, rep: entry.rep, customer: entry.customers[idx] });
+if (updated.length === 0) {
         if (!confirm("This removes the last customer and deletes the submission. Continue?")) return;
         await deleteSubmissionById(entryId);
         document.getElementById("ecard-"+entryId)?.remove();
@@ -1211,8 +1437,9 @@
         notes: kind === "escalation" ? (document.getElementById("newnotes-"+entryId)?.value || "").trim() : "",
         email: (document.getElementById("newemail-"+entryId)?.value || "").trim().toLowerCase(),
         phone: formatPhone(document.getElementById("newphone-"+entryId)?.value || ""),
-        esid: cleanEsid(document.getElementById("newesid-"+entryId)?.value || "")
-      }];
+        esid: cleanEsid(document.getElementById("newesid-"+entryId)?.value || ""),
+confirmation: (document.getElementById("newconf-"+entryId)?.value || "").trim()
+}];
       const { energy, battery } = calcStats(updated);
       await updateSubmission(entryId, { customers: updated, enrollments: energy, batteries: battery });
       refreshEntryCard(entryId, { ...entry, customers: updated, enrollments: energy, batteries: battery });
@@ -1241,7 +1468,8 @@
         email: val("eemail").toLowerCase(),
         phone: formatPhone(val("ephone")),
         esid: cleanEsid(val("eesid")),
-        notes: val("enotes")
+confirmation: val("econf"),
+notes: val("enotes")
       } : c);
       await updateSubmission(entryId, { customers: updated });
       refreshEntryCard(entryId, { ...entry, customers: updated });
@@ -1291,8 +1519,9 @@
       const all = await getAllSubmissions();
       if (all.length === 0) { alert("No submissions to export."); return; }
 
-      const header = ["Week Ending", "Date", "Record Type", "Rep Name", "Customer Name", "Sale Type", "Store", "Store #", "Customer Address", "Customer Email", "Customer Phone", "Meter ESID", "Escalation Notes", "Submitted At"];
-      const TEXT_COLS = [7, 11]; // Store # and ESID stay text (leading zeros / long numbers)
+      const header = ["Week Ending", "Date", "Record Type", "Rep Name", "Customer Name", "Sale Type", "Store", "Store #", "Customer Address", "Customer Email", "Customer Phone", "Meter ESID", "Escalation Notes", "Submitted At", "Confirmation #", "Proof Photo", "Photo Flag"];
+const TEXT_COLS = [7, 11, 14]; // Store #, ESID and Confirmation # stay text (leading zeros / long numbers)
+const PROOF_COL = 15;
       const weeks = {};
       all.forEach(entry => {
         const wk = getWeekStartKey(entry.date);
@@ -1312,15 +1541,18 @@
             c.phone || "",
             c.esid || "",
             c.notes || "",
-            entry.time
-          ];
+entry.time,
+c.confirmation || "",
+c.proofUrl || (isEsc(c) ? "" : "MISSING"),
+proofFlag(c, entry.date)
+];
           (isEsc(c) ? weeks[wk].esc : weeks[wk].sales).push(row);
         });
       });
 
       const byDateRep = (a,b) => new Date(a[1]) - new Date(b[1]) || a[3].localeCompare(b[3]);
       const wb = XLSX.utils.book_new();
-      const summary = [["Week (Mon–Sun)", "Total Sales", "Energy", "Battery", "Reps", "Escalations"]];
+      const summary = [["Week (Mon–Sun)", "Total Sales", "Energy", "Battery", "Reps", "Escalations", "Missing Proof Photo"]];
       Object.keys(weeks).sort().reverse().forEach(wk => {
         const sales = weeks[wk].sales.sort(byDateRep);
         const escs = weeks[wk].esc.sort(byDateRep);
@@ -1332,15 +1564,20 @@
           data.push([], [], ["⚠️ ESCALATIONS — NOT COUNTED AS SALES"], header, ...escs, [], ["ESCALATION TOTAL", "", "", "", `${escs.length} escalation${escs.length !== 1 ? "s" : ""}`]);
         }
         const ws = XLSX.utils.aoa_to_sheet(data);
-        ws["!cols"] = [14, 16, 12, 20, 24, 22, 12, 9, 34, 28, 16, 24, 44, 12].map(w => ({ wch: w }));
+        ws["!cols"] = [14, 16, 12, 20, 24, 22, 12, 9, 34, 28, 16, 24, 44, 12, 18, 14, 36].map(w => ({ wch: w }));
+// Turn photo URLs into clickable "View Photo" links
+for (let r = 1; r < data.length; r++) {
+const cell = ws[XLSX.utils.encode_cell({ r, c: PROOF_COL })];
+if (cell && typeof cell.v === "string" && cell.v.startsWith("http")) { cell.l = { Target: cell.v, Tooltip: "Open proof photo" }; cell.v = "View Photo"; cell.t = "s"; }
+}
         for (let r = 1; r < data.length; r++) TEXT_COLS.forEach(col => {
           const cell = ws[XLSX.utils.encode_cell({ r, c: col })]; if (cell) cell.t = "s";
         });
         XLSX.utils.book_append_sheet(wb, ws, weekTabName(wk).slice(0, 31));
-        summary.push([weekTabName(wk), sales.length, energy, battery, reps, escs.length]);
+        summary.push([weekTabName(wk), sales.length, energy, battery, reps, escs.length, sales.filter(r => r[PROOF_COL] === "MISSING").length]);
       });
       const sws = XLSX.utils.aoa_to_sheet(summary);
-      sws["!cols"] = [{ wch: 18 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 8 }, { wch: 12 }];
+      sws["!cols"] = [{ wch: 18 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 8 }, { wch: 12 }, { wch: 20 }];
       XLSX.utils.book_append_sheet(wb, sws, "Summary");
       // Put Summary first
       wb.SheetNames.unshift(wb.SheetNames.pop());
