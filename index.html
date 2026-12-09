@@ -1001,6 +1001,7 @@ if (c.confirmation) parts.push(`🧾 Conf # ${esc(c.confirmation)}`);
   function showSubmit() {
     document.getElementById("submit-date").textContent = todayLabel();
     document.getElementById("rep-name").value = "";
+document.getElementById("submit-btn").textContent = "Submit Check-In ⚡";
     customerCount = 0;
     document.getElementById("customer-rows").innerHTML = "";
     const sel = document.getElementById("submission-date");
@@ -1164,14 +1165,18 @@ btn.disabled = true; btn.textContent = "Saving...";
       const existing = await dbFetch(`submissions?date=eq.${selectedDate}&order=created_at.asc`);
       const match = existing.find(s => s.rep.toLowerCase() === repName.toLowerCase());
       if (match) {
-        conflictEntry = match;
-        document.getElementById("conflict-sub").textContent = `You already have a submission for ${formatDateLabel(selectedDate)}. What would you like to do?`;
-        document.getElementById("conflict-existing-list").innerHTML = match.customers.map(c =>
-          `<div class="conflict-customer"><span style="color:#374151">•</span><span>${esc(c.name)}</span><span style="font-size:10px;color:${isEsc(c)?"#fbbf24":"#6b7280"}">${isEsc(c) ? "⚠️ Escalation" : resolveSaleType(c)}</span></div>`
-        ).join("");
-        showView("conflict");
-        btn.disabled = false; btn.textContent = "Submit Check-In ⚡"; return;
-      }
+// Rep already logged sales for this date: add these customers to that submission automatically
+const merged = [...(match.customers || []), ...customers];
+const st = calcStats(merged);
+await updateSubmission(match.id, { customers: merged, enrollments: st.energy, batteries: st.battery });
+const added = calcStats(customers);
+document.getElementById("success-title").textContent = "Added!";
+document.getElementById("success-msg").textContent = `${added.total} sale(s) added` + (added.escalations ? ` and ${added.escalations} escalation(s)` : "") + `. Total for this date: ${st.total} sale(s) — ${st.energy} energy, ${st.battery} battery.`;
+showView("success");
+btn.disabled = false; btn.textContent = "Submit Check-In ⚡";
+pushSlackLeaderboard();
+return;
+}
       const { total, energy, battery, escalations } = calcStats(customers);
       const now = new Date();
       const submittedDate = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
