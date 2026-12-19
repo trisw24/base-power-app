@@ -530,14 +530,16 @@
     // Aggregate per rep
     const repMap = {};
     weekData.forEach(s => {
-      if (!repMap[s.rep]) repMap[s.rep] = { total: 0, energy: 0, battery: 0 };
+      if (!repMap[s.rep]) repMap[s.rep] = { total: 0, energy: 0, battery: 0, revenue: 0 };
       const st = calcStats(s.customers);
       repMap[s.rep].total += st.total;
       repMap[s.rep].energy += st.energy;
       repMap[s.rep].battery += st.battery;
+      repMap[s.rep].revenue += st.revenue;
     });
 
-    const sorted = Object.entries(repMap).filter(([,s]) => s.total > 0).sort((a,b) => b[1].total - a[1].total);
+    // Rank by revenue; ties broken by sale count
+    const sorted = Object.entries(repMap).filter(([,s]) => s.total > 0).sort((a,b) => (b[1].revenue - a[1].revenue) || (b[1].total - a[1].total));
     const medals = ["🥇","🥈","🥉"];
     const startLabel = new Date(start + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" });
     const endLabel   = new Date(end   + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" });
@@ -548,13 +550,13 @@
 
     const rows = sorted.map(([rep, stats], i) => {
       const rank = medals[i] || `${i+1}.`;
-      return `${rank} *${rep}* — ${stats.total} sale${stats.total !== 1 ? "s" : ""}  ⚡${stats.energy} · 🔋${stats.battery}`;
+      return `${rank} *${rep}* — *${fmtMoney(stats.revenue)}*  (${stats.total} sale${stats.total !== 1 ? "s" : ""}  ⚡${stats.energy} · 🔋${stats.battery})`;
     }).join("\n");
 
-    const totals = sorted.reduce((acc,[,s]) => ({ total: acc.total+s.total, energy: acc.energy+s.energy, battery: acc.battery+s.battery }), {total:0,energy:0,battery:0});
+    const totals = sorted.reduce((acc,[,s]) => ({ total: acc.total+s.total, energy: acc.energy+s.energy, battery: acc.battery+s.battery, revenue: acc.revenue+s.revenue }), {total:0,energy:0,battery:0,revenue:0});
     const updatedAt = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
 
-    return `⚡ *BASE Power Leaderboard* | Week of ${startLabel} – ${endLabel}\n\n${rows}\n\n─────────────────\n📊 Team Total: *${totals.total}* sales  ⚡${totals.energy} · 🔋${totals.battery}\n_Updated ${updatedAt}_`;
+    return `⚡ *BASE Power Leaderboard* | Week of ${startLabel} – ${endLabel}\n\n${rows}\n\n─────────────────\n📊 Team Total: *${fmtMoney(totals.revenue)}*  (${totals.total} sales  ⚡${totals.energy} · 🔋${totals.battery})\n_Updated ${updatedAt}_`;
   }
 
   // Get the Monday date key for the current week
@@ -931,8 +933,19 @@ if (c.confirmation) parts.push(`🧾 Conf # ${esc(c.confirmation)}`);
     const sales = (customers || []).filter(c => !isEsc(c));
     const energy = sales.filter(c => { const t = resolvedType(c); return t === "energy" || t === "both"; }).length;
     const battery = sales.filter(c => { const t = resolvedType(c); return t === "battery" || t === "both"; }).length;
-    return { total: sales.length, energy, battery, escalations: (customers || []).length - sales.length };
+    const revenue = sales.reduce((sum, c) => sum + saleRevenue(c), 0);
+    return { total: sales.length, energy, battery, revenue, escalations: (customers || []).length - sales.length };
   }
+
+  // ── REVENUE RATES (office payout per sale) — edit here if rates change ──
+  const REVENUE_RATES = { energy: 140, battery: 320, both: 460 };
+  const HEB_ENERGY_RATE = 210; // HEB energy-only
+  function saleRevenue(c) {
+    const t = resolvedType(c);
+    if (t === "energy" && c.storeChain === "heb") return HEB_ENERGY_RATE;
+    return REVENUE_RATES[t] || 0;
+  }
+  const fmtMoney = n => "$" + Math.round(n).toLocaleString("en-US");
 
   // Normalize rep name: trim, title-case each word
   function normalizeName(name) {
